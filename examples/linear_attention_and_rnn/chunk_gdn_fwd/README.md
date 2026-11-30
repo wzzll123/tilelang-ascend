@@ -32,15 +32,15 @@ chunks contain 64 tokens, independently of the reference's chunk size.
 
 ## Validation
 
-Run on an idle NPU with the trusted official reference:
+Reuse the existing GDN test from the repository root:
 
 ```bash
-python3 test_opt_gdn.py --reference /path/to/opt_gdn_full.py
+python3 examples/linear_attention_and_rnn/opt_gdn_full.py
 ```
 
-The test extracts the original `ref_seq_gdn` and `test_configs` and preserves
-its seed, input construction, FP16 output and `rtol=atol=1e-3`. It avoids the
-reference module's top-level compile/run loop. Reference:
+The test runs both the original six-stage implementation and this fused
+implementation using the same inputs, `test_configs`, `ref_seq_gdn` oracle and
+`rtol=atol=1e-3`. Reference:
 [TileLang-Ascend opt_gdn_full.py](https://github.com/tile-ai/tilelang-ascend/blob/24d0bc21f1ca896616a6b6dcf12e421a8e005c24/examples/linear_attention_and_rnn/opt_gdn_full.py).
 
 On NPU3 (Ascend 910B, CANN 9.0.0), the original case and the long-sequence

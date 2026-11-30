@@ -1,6 +1,7 @@
 import tilelang
 import torch
 import torch.nn.functional as F
+from chunk_gdn_fwd.model_new_tilelang import ModelNew as FusedGDN
 
 from opt_gdn.opt_gdn_chunk_cumsum import cumsum_ker
 from opt_gdn.opt_gdn_chunk_h import chunk_h_ker
@@ -37,6 +38,7 @@ def ref_seq_gdn(q, k, v, g, beta):
 
 tilelang.cache.clear_cache()
 torch.manual_seed(0)
+fused_gdn = FusedGDN()
 torch.set_printoptions(threshold = float('inf'), sci_mode = True)
 
 test_configs = [
@@ -79,6 +81,8 @@ for B, H, L, DK, DV, C, BK, BV in test_configs:
 	o = ker6(q, k, nv, s, g_sum, msk2)
 	ref_o = ref_seq_gdn(q, k, v, g, beta)
 	torch.testing.assert_close(o.cpu(), ref_o.cpu(), rtol=1e-3, atol=1e-3)
+	fused_o = fused_gdn(q, k, v, g, beta)
+	torch.testing.assert_close(fused_o.cpu(), ref_o.cpu(), rtol=1e-3, atol=1e-3)
 	print("Test passed!")
 
 print("Kernel Output Match!")
