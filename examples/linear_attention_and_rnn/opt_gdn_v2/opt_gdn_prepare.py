@@ -27,7 +27,8 @@ EYE_ = 186368                                    # fp32 [64] / [64,1]
 def fuse(B, S, H, K, V, NAIC=20):
     C = 64
     NC = (S + C - 1) // C
-    NT = B * H * NC
+    NH = B * H
+    NT = NH * NC
     NAIC = min(NAIC, (NT + 3) // 4)
     KV = K + V
     WY_BLOCK = 256 if K == 128 and V == 128 else (128 if K % 128 == 0 and V % 128 == 0 else 64)
@@ -295,10 +296,9 @@ def fuse(B, S, H, K, V, NAIC=20):
              IB: T.Tensor([NT, C, C], 'float16'),
              W: T.Tensor([NT, C, K], 'float16'),
              U: T.Tensor([NT, C, V], 'float16')):
-        NG = NT // 4 + (1 if NT % 4 else 0)
+        task_groups = (NT + 3) // 4
         with T.Kernel(NAIC, is_npu=True) as (bid, vid):
-            my_tasks = NG // NAIC + T.if_then_else(bid < NG % NAIC, 1, 0)
-            my_start = bid * (NG // NAIC) + T.min(bid, NG % NAIC)
+            groups_per_core = (task_groups + NAIC - 1 - bid) // NAIC
             # ---- C-side buffers ----
             qkl = T.alloc_L1([2*C,K],'float16')
             kgl = T.alloc_L1([C, K], 'float16')
@@ -369,86 +369,84 @@ def fuse(B, S, H, K, V, NAIC=20):
                 broad2F: BROAD2_,
             })
             with T.Scope('C'):
-                T._src_code('AscendC::SetHF32Mode(AscendC::HF32Mode::DISABLE);')
-                for gi in T.serial(my_tasks):
-                    tb0 = 4 * (bid + gi * NAIC)
-                    # --- score pair A (slots 0,2) then pair B (slots 1,3) ---
-                    t = T.if_then_else((tb0 + 0) < NT, ((tb0 + 0) % (B*H)) * NC + (tb0 + 0) // (B*H), NT)
-                    if t < NT:
-                        c_score(t, 2, NC, H, C, K)
-                    t = T.if_then_else((tb0 + 2) < NT, ((tb0 + 2) % (B*H)) * NC + (tb0 + 2) // (B*H), NT)
-                    if t < NT:
-                        c_score(t, 4, NC, H, C, K)
+                for group in T.serial(groups_per_core):
+                    group_base = 4 * (bid + group * NAIC)
+                    # Each Vector subcore owns two slots: (0,1) or (2,3).
+                    # Visit the first slot of each subcore, then the second.
+                    # Map (chunk, batch/head) order to head-major storage.
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_score(task, 2 + 2 * lane, NC, H, C, K)
                     T.wait_cross_flag(0)
-                    t = T.if_then_else((tb0 + 1) < NT, ((tb0 + 1) % (B*H)) * NC + (tb0 + 1) // (B*H), NT)
-                    if t < NT:
-                        c_score(t, 3, NC, H, C, K)
-                    t = T.if_then_else((tb0 + 3) < NT, ((tb0 + 3) % (B*H)) * NC + (tb0 + 3) // (B*H), NT)
-                    if t < NT:
-                        c_score(t, 5, NC, H, C, K)
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane + 1
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_score(task, 3 + 2 * lane, NC, H, C, K)
                     T.wait_cross_flag(1)
-                    # --- cross pair A ---
+
+                    # Finish inverse/WY for slots (0,2), then (1,3).
                     T.wait_cross_flag(6)
-                    t = T.if_then_else((tb0 + 0) < NT, ((tb0 + 0) % (B*H)) * NC + (tb0 + 0) // (B*H), NT)
-                    if t < NT:
-                        c_cross(t, True)
-                    t = T.if_then_else((tb0 + 2) < NT, ((tb0 + 2) % (B*H)) * NC + (tb0 + 2) // (B*H), NT)
-                    if t < NT:
-                        c_cross(t, False)
-                    # --- WY A, then cross B: no Vector finish roundtrip ---
-                    t = T.if_then_else((tb0 + 0) < NT, ((tb0 + 0) % (B*H)) * NC + (tb0 + 0) // (B*H), NT)
-                    if t < NT:
-                        c_wy(t, True, NC, H, C, S, NB, KB, WY_BLOCK)
-                    t = T.if_then_else((tb0 + 2) < NT, ((tb0 + 2) % (B*H)) * NC + (tb0 + 2) // (B*H), NT)
-                    if t < NT:
-                        c_wy(t, False, NC, H, C, S, NB, KB, WY_BLOCK)
-                    # --- cross pair B ---
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_cross(task, lane == 0)
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_wy(task, lane == 0, NC, H, C, S, NB, KB, WY_BLOCK)
+
                     T.wait_cross_flag(7)
-                    t = T.if_then_else((tb0 + 1) < NT, ((tb0 + 1) % (B*H)) * NC + (tb0 + 1) // (B*H), NT)
-                    if t < NT:
-                        c_cross(t, False)
-                    t = T.if_then_else((tb0 + 3) < NT, ((tb0 + 3) % (B*H)) * NC + (tb0 + 3) // (B*H), NT)
-                    if t < NT:
-                        c_cross(t, False)
-                    t = T.if_then_else((tb0 + 1) < NT, ((tb0 + 1) % (B*H)) * NC + (tb0 + 1) // (B*H), NT)
-                    if t < NT:
-                        c_wy(t, False, NC, H, C, S, NB, KB, WY_BLOCK)
-                    t = T.if_then_else((tb0 + 3) < NT, ((tb0 + 3) % (B*H)) * NC + (tb0 + 3) // (B*H), NT)
-                    if t < NT:
-                        c_wy(t, False, NC, H, C, S, NB, KB, WY_BLOCK)
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane + 1
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_cross(task, False)
+                    for lane in T.unroll(2):
+                        slot = group_base + 2 * lane + 1
+                        if slot < NT:
+                            task = (slot % NH) * NC + slot // NH
+                            c_wy(task, False, NC, H, C, S, NB, KB, WY_BLOCK)
             with T.Scope('V'):
                 T.copy(EYE[0, 0:32, 0:32], eye[0, 0:32, 0:32])
                 T.copy(EYE[1, 0:32, 0:32], eye[1, 0:32, 0:32])
                 T.copy(OFFSETS[0:128],col_idx)
                 event('MTE2','V')
-                for gi in T.serial(my_tasks):
+                for group in T.serial(groups_per_core):
+                    group_base = 4 * (bid + group * NAIC)
                     event('V','MTE2')
                     event('MTE3','MTE2')
                     T.copy(SCAN_OFFSETS, scan_idx)
                     event('MTE2','V')
-                    tA = T.if_then_else((4 * (bid + gi * NAIC) + 2 * vid) < NT, ((4 * (bid + gi * NAIC) + 2 * vid) % (B*H)) * NC + (4 * (bid + gi * NAIC) + 2 * vid) // (B*H), NT)
+                    first_slot = group_base + 2 * vid
+                    second_slot = first_slot + 1
+                    task_a = (first_slot % NH) * NC + first_slot // NH
+                    task_b = (second_slot % NH) * NC + second_slot // NH
                     # gate pair A then B (flag set even for invalid slots)
-                    if tA < NT:
-                        v_gate(tA, 0, NC, H, C, K)
+                    if first_slot < NT:
+                        v_gate(task_a, 0, NC, H, C, K)
                     T.set_cross_flag('MTE3', 0)
-                    tB = T.if_then_else((4 * (bid + gi * NAIC) + 2 * vid + 1) < NT, ((4 * (bid + gi * NAIC) + 2 * vid + 1) % (B*H)) * NC + (4 * (bid + gi * NAIC) + 2 * vid + 1) // (B*H), NT)
-                    if tB < NT:
-                        v_gate(tB, 1, NC, H, C, K)
+                    if second_slot < NT:
+                        v_gate(task_b, 1, NC, H, C, K)
                     T.set_cross_flag('MTE3', 1)
-                # msA -> msB -> [oA wait] finA -> [oB wait] finB.
+                    # msA -> msB -> [oA wait] finA -> [oB wait] finB.
                     # diag/diagB are separate buffers, so chunk B's solve does not
                     # clobber chunk A's; C's cross(A) overlaps V's solve(B).
-                    if tA < NT:
-                        v_mask_only(tA, 0, C, 0)
+                    if first_slot < NT:
+                        v_mask_only(task_a, 0, C, 0)
                     # Immutable index metadata stays in a dedicated UB slot across tasks.
-                    if tA < NT:
+                    if first_slot < NT:
                         T._src_code('AscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffffffffffULL));\nAscendC::Muls<float,false>(originalL[0],diagAB[0],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::UnaryRepeatParams());\nAscendC::PipeBarrier<PIPE_V>();\nAscendC::Muls<float,false>(diagAB[0],eye[0],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(16),AscendC::UnaryRepeatParams());\nAscendC::Muls<float,false>(diagAB[1024],eye[1024],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(16),AscendC::UnaryRepeatParams());\nAscendC::PipeBarrier<PIPE_V>();\nfor (int inv_col=0;inv_col<31;++inv_col) {\nAscendC::Gather<float>(rowcAB[0],originalL[0],col_idx[0],uint32_t(inv_col*4),uint32_t(64));\nAscendC::PipeBarrier<PIPE_V>();\nAscendC::Brcb<float>(broad2F[0],rowcAB[0],8,AscendC::BrcbRepeatParams(1,8));\nAscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffULL));\nAscendC::Mul<float,false>(prodAB[0],diagAB[0+inv_col*32],broad2F[0],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams(1,1,0,4,0,1));\nAscendC::Mul<float,false>(prodAB[1024],diagAB[1024+inv_col*32],broad2F[256],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams(1,1,0,4,0,1));\nAscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffffffffffULL));\nAscendC::Sub<float,false>(diagAB[0],diagAB[0],prodAB[0],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams());\n}',originalL.access_ptr('rw'),diagAB.access_ptr('rw'),col_idx.access_ptr('r'),rowcAB.access_ptr('rw'),prodAB.access_ptr('rw'),broad2F.access_ptr('rw'),eye.access_ptr('r'))
-                        v_solve_store(tA,C,0)
+                        v_solve_store(task_a,C,0)
                     T.set_cross_flag('MTE3',6)
-                    if tB < NT:
-                        v_mask_only(tB, 1, C, 2)
-                    if tB < NT:
+                    if second_slot < NT:
+                        v_mask_only(task_b, 1, C, 2)
+                    if second_slot < NT:
                         T._src_code('AscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffffffffffULL));\nAscendC::Muls<float,false>(originalL[0],diagAB[2048],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::UnaryRepeatParams());\nAscendC::PipeBarrier<PIPE_V>();\nAscendC::Muls<float,false>(diagAB[2048],eye[0],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(16),AscendC::UnaryRepeatParams());\nAscendC::Muls<float,false>(diagAB[3072],eye[1024],1.0f,AscendC::MASK_PLACEHOLDER,uint8_t(16),AscendC::UnaryRepeatParams());\nAscendC::PipeBarrier<PIPE_V>();\nfor (int inv_col=0;inv_col<31;++inv_col) {\nAscendC::Gather<float>(rowcAB[0],originalL[0],col_idx[0],uint32_t(inv_col*4),uint32_t(64));\nAscendC::PipeBarrier<PIPE_V>();\nAscendC::Brcb<float>(broad2F[0],rowcAB[0],8,AscendC::BrcbRepeatParams(1,8));\nAscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffULL));\nAscendC::Mul<float,false>(prodAB[0],diagAB[2048+inv_col*32],broad2F[0],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams(1,1,0,4,0,1));\nAscendC::Mul<float,false>(prodAB[1024],diagAB[3072+inv_col*32],broad2F[256],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams(1,1,0,4,0,1));\nAscendC::PipeBarrier<PIPE_V>(); AscendC::SetMaskNorm(); AscendC::SetVectorMask<uint8_t>(uint64_t(0),uint64_t(0xffffffffffffffffULL));\nAscendC::Sub<float,false>(diagAB[2048],diagAB[2048],prodAB[0],AscendC::MASK_PLACEHOLDER,uint8_t(32),AscendC::BinaryRepeatParams());\n}',originalL.access_ptr('rw'),diagAB.access_ptr('rw'),col_idx.access_ptr('r'),rowcAB.access_ptr('rw'),prodAB.access_ptr('rw'),broad2F.access_ptr('rw'),eye.access_ptr('r'))
-                        v_solve_store(tB,C,2)
+                        v_solve_store(task_b,C,2)
                     T.set_cross_flag('MTE3',7)
     return main
