@@ -1,7 +1,7 @@
 import tilelang
 import torch
 import torch.nn.functional as F
-from chunk_gdn_fwd.model_new_tilelang import ModelNew as FusedGDN
+from opt_gdn_v2.model_new_tilelang import ModelNew as FusedGDN
 
 from opt_gdn.opt_gdn_chunk_cumsum import cumsum_ker
 from opt_gdn.opt_gdn_chunk_h import chunk_h_ker
